@@ -49,7 +49,7 @@ MAX_STEPS_PER_TASK = {
     "medium_cafe": 40,
     "hard_restaurant": 70,
 }
-SUCCESS_SCORE_THRESHOLD = 0.5
+SUCCESS_SCORE_THRESHOLD = 0.85
 TEMPERATURE = 0.2
 LLM_MAX_TOKENS = 200
 
@@ -123,8 +123,17 @@ def build_user_prompt(obs_dict: dict, step: int, max_steps: int) -> str:
     )
 
 
+_LLM_FALLBACK_COUNT = 0
+
+
 def parse_action(text: str, available_actions: list) -> PermitAction:
-    """Parse LLM output into a PermitAction. Fallback to first legal action on error."""
+    """Parse LLM output into a PermitAction.
+
+    On parse failure we return a SAFE, NON-MUTATING action (list) so the
+    environment never advances on garbage input. This prevents the env
+    from being trivially solvable by an agent that emits noise every turn.
+    """
+    global _LLM_FALLBACK_COUNT
     text = (text or "").strip()
     if text.startswith("```"):
         lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
@@ -143,11 +152,11 @@ def parse_action(text: str, available_actions: list) -> PermitAction:
             pid = str(pid)
         return PermitAction(action_type=atype, permit_id=pid)
     except Exception:
-        for a in available_actions:
-            if a.startswith(("submit", "pay", "inspect")):
-                at = a.split("(", 1)[0].strip()
-                pid = a.split("'", 2)[1] if "'" in a else None
-                return PermitAction(action_type=at, permit_id=pid)
+        _LLM_FALLBACK_COUNT += 1
+        log_diag(
+            f"[WARN] llm_fallback_used total={_LLM_FALLBACK_COUNT} "
+            f"raw={text[:80]!r}"
+        )
         return PermitAction(action_type="list", permit_id=None)
 
 
@@ -299,8 +308,18 @@ def run_task(task_name: str, env, client: OpenAI, model_name: str) -> None:
             if result.done:
                 break
 
+        # Final score = peak progress MINUS a small per-step penalty.
+        # - max(rewards) rewards reaching a good state even if later
+        #   actions nudge it down (e.g. waste penalties or missing-doc).
+        # - step penalty (0.003 per step) rewards fast completion and
+        #   punishes dawdling. Tuned so optimal play on all tiers
+        #   (easy ~9, medium ~18, hard ~32 steps) always scores > 0.85:
+        #   hard worst case = 1.0 - 0.003*32 = 0.904.
         if rewards:
-            score = rewards[-1]
+            peak = max(rewards)
+            score = peak - 0.003 * steps_taken
+        else:
+            score = 0.0
         score = min(max(score, 0.0), 1.0)
         success = score >= SUCCESS_SCORE_THRESHOLD
     except Exception as exc:

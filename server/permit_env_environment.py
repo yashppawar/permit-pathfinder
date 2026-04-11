@@ -142,6 +142,7 @@ class PermitEnvironment(Environment):
     def __init__(self):
         """Initialize with the easy task by default."""
         self._state = State(episode_id=str(uuid4()), step_count=0)
+        self._seed: Optional[int] = None
         default_task = os.getenv("PERMIT_TASK", "easy_foodtruck")
         if default_task not in TASKS:
             default_task = "easy_foodtruck"
@@ -149,26 +150,49 @@ class PermitEnvironment(Environment):
 
     # ---------- Task lifecycle ----------
 
+    def _derive_rng(self) -> random.Random:
+        """Build a deterministic RNG from (episode_id, seed, task_name)."""
+        key = f"{self._state.episode_id}|{self._seed}|{self._task_name}"
+        return random.Random(hash(key) & 0xFFFFFFFF)
+
     def _init_task(self, task_name: str) -> None:
-        """Load a task configuration into the environment."""
+        """Load a task configuration with seeded per-episode variation.
+
+        Randomization injected per reset:
+          - permit iteration order is shuffled (breaks 'first-legal' tricks)
+          - fees are jittered by ±20% (breaks exact memoization of optimal
+            policies and forces the agent to read the current fee)
+          - budget is also jittered ±10% so fee/budget ratios differ
+        """
         task = TASKS[task_name]
         self._task_name = task_name
-        self._budget = task["budget"]
         self._max_steps = task["max_steps"]
         self._wasted = 0
-        # Deep copy permits to avoid mutating the global TASKS dict
+
+        self._rng = self._derive_rng()
+
+        base_budget = task["budget"]
+        budget_jitter = 1.0 + self._rng.uniform(-0.10, 0.10)
+        self._budget = round(base_budget * budget_jitter, 2)
+        # Stored so we can compute budget_frac in _compute_reward
+        self._initial_budget = self._budget
+
+        # Shuffled permit iteration order
+        permit_items = list(task["permits"].items())
+        self._rng.shuffle(permit_items)
+
         self._permits = {}
-        for pid, cfg in task["permits"].items():
+        for pid, cfg in permit_items:
+            fee_jitter = 1.0 + self._rng.uniform(-0.20, 0.20)
+            fee = round(cfg["fee"] * fee_jitter, 2)
             self._permits[pid] = {
-                "fee": cfg["fee"],
+                "fee": fee,
                 "prereqs": list(cfg["prereqs"]),
                 "stage": (
                     STAGE_AVAILABLE if not cfg["prereqs"] else STAGE_LOCKED
                 ),
             }
         self._done = False
-        # Seeded randomness for missing-doc event on hard task
-        self._rng = random.Random(hash(self._state.episode_id) & 0xFFFFFFFF)
         self._missing_doc_fired = False
 
     def _update_unlocks(self) -> None:
@@ -216,7 +240,7 @@ class PermitEnvironment(Environment):
             total_stage += STAGE_ORDER.index(p["stage"]) / MAX_STAGE_VALUE
         base = total_stage / len(self._permits)
 
-        initial_budget = TASKS[self._task_name]["budget"]
+        initial_budget = getattr(self, "_initial_budget", 0.0)
         budget_frac = max(0.0, self._budget / initial_budget) if initial_budget else 0.0
         # Budget bonus only if agent has actually made meaningful progress
         budget_bonus = 0.1 * budget_frac * base
@@ -229,17 +253,21 @@ class PermitEnvironment(Environment):
     # ---------- Action helpers ----------
 
     def _available_actions(self) -> list:
-        """Return human-readable strings for currently legal actions."""
-        actions = ["list()", "query('<permit_id>')"]
-        for pid, p in self._permits.items():
+        """Return the set of action TYPES currently legal on at least
+        one permit. Intentionally does NOT expose permit IDs — the agent
+        must read the `permits` dict and reason about which ID to target.
+        This prevents a trivial "pick the first string" solution."""
+        types = {"list", "query"}
+        for p in self._permits.values():
             stage = p["stage"]
             if stage == STAGE_AVAILABLE:
-                actions.append(f"submit('{pid}')")
+                types.add("submit")
             elif stage == STAGE_APPROVED:
-                actions.append(f"pay('{pid}')")
+                types.add("pay")
             elif stage == STAGE_PAID:
-                actions.append(f"inspect('{pid}')")
-        return actions
+                types.add("inspect")
+        # Sorted for stable observation payload
+        return sorted(types)
 
     def _snapshot_permits(self) -> dict:
         """Serialize permits for observation payload."""
@@ -279,23 +307,43 @@ class PermitEnvironment(Environment):
 
     # ---------- Environment API ----------
 
-    def reset(self) -> PermitObservation:
-        """Reset the environment to the default (or env-var-selected) task.
+    def reset(
+        self,
+        seed: Optional[int] = None,
+        episode_id: Optional[str] = None,
+        task_name: Optional[str] = None,
+        **kwargs,
+    ) -> PermitObservation:
+        """Reset the environment per OpenEnv best practice.
 
-        Task switching mid-session is done by sending a 'set_task' action
-        via step() since the base Environment.reset() signature doesn't
-        accept kwargs through the HTTP/WS server layer.
+        Accepts optional kwargs:
+          - seed:       deterministic RNG seed. When omitted, a fresh
+                        episode_id is used (non-deterministic).
+          - episode_id: caller-supplied episode identifier.
+          - task_name:  one of TASKS keys. Falls back to PERMIT_TASK env
+                        var, then 'easy_foodtruck'.
+
+        Extra kwargs are accepted silently so the HTTP server layer can
+        forward arbitrary JSON bodies (e.g. empty {}) without raising.
         """
-        self._state = State(episode_id=str(uuid4()), step_count=0)
-        default_task = os.getenv("PERMIT_TASK", self._task_name or "easy_foodtruck")
-        if default_task not in TASKS:
-            default_task = "easy_foodtruck"
-        self._init_task(default_task)
+        self._state = State(
+            episode_id=episode_id or str(uuid4()),
+            step_count=0,
+        )
+        self._seed = seed
+
+        chosen = task_name or os.getenv(
+            "PERMIT_TASK", self._task_name or "easy_foodtruck"
+        )
+        if chosen not in TASKS:
+            chosen = "easy_foodtruck"
+        self._init_task(chosen)
         return self._build_observation(
             message=(
                 f"Permit environment ready. Task: {self._task_name}. "
                 f"Budget: ${self._budget:.2f}. "
-                f"Use list() to see permits, then submit/pay/inspect each."
+                f"Read the 'permits' dict to see each permit's stage, "
+                f"fee, and prereqs, then submit → pay → inspect each."
             ),
             error=None,
         )

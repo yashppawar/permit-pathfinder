@@ -19,8 +19,9 @@ class PermitAction(Action):
     action_type: str = Field(
         ...,
         description=(
-            "One of: 'submit', 'pay', 'inspect', 'query', 'list'. "
-            "'list' ignores permit_id and returns all permits."
+            "One of: 'submit', 'pay', 'inspect', 'query', 'list', 'set_task'. "
+            "'list' ignores permit_id and returns all permits. "
+            "'set_task' uses permit_id to carry the target task name."
         ),
     )
     permit_id: Optional[str] = Field(
