@@ -37,7 +37,7 @@ except ImportError:
 # ---------- Environment configuration ----------
 API_BASE_URL = os.getenv("API_BASE_URL") or "https://router.huggingface.co/v1"
 MODEL_NAME = os.getenv("MODEL_NAME") or "Qwen/Qwen2.5-72B-Instruct"
-API_KEY = os.getenv("HF_TOKEN") or os.getenv("API_KEY")
+API_KEY = os.getenv("API_KEY") or os.getenv("HF_TOKEN")
 IMAGE_NAME = os.getenv("LOCAL_IMAGE_NAME") or os.getenv("IMAGE_NAME")
 OPENENV_BASE_URL = os.getenv("OPENENV_BASE_URL")
 
@@ -151,12 +151,73 @@ def parse_action(text: str, available_actions: list) -> PermitAction:
         return PermitAction(action_type="list", permit_id=None)
 
 
+def resolve_model_name(client: OpenAI) -> str:
+    """Discover a valid model via the LiteLLM proxy. Falls back to
+    the requested MODEL_NAME or the first proxy-served model."""
+    requested = (MODEL_NAME or "").strip()
+    try:
+        models = list(client.models.list())
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to list models through LiteLLM proxy: {exc}"
+        ) from exc
+
+    ids = [m.id for m in models]
+    if requested and requested in ids:
+        log_diag(f"[INFO] Using requested model: {requested}")
+        return requested
+    if ids:
+        log_diag(
+            f"[WARN] MODEL_NAME '{requested}' not served by proxy. "
+            f"Falling back to '{ids[0]}'."
+        )
+        return ids[0]
+    if requested:
+        log_diag(f"[WARN] Proxy returned no models; using requested '{requested}'.")
+        return requested
+    raise RuntimeError("LiteLLM proxy returned no models and no MODEL_NAME is set.")
+
+
+def ensure_llm_proxy_call(client: OpenAI, model_name: str) -> None:
+    """Make one guaranteed chat.completions.create call so the LiteLLM
+    proxy registers at least one real inference request per run."""
+    try:
+        completion = client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are a concise permit-navigation planning assistant.",
+                },
+                {
+                    "role": "user",
+                    "content": "Reply 'ready' if you can read this.",
+                },
+            ],
+            max_tokens=16,
+            temperature=0,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"LiteLLM proxy chat.completions.create failed: {exc}"
+        ) from exc
+
+    content = ""
+    if completion and completion.choices:
+        content = completion.choices[0].message.content or ""
+    log_diag(f"[INFO] Proxy readiness OK with model '{model_name}': {content!r}")
+
+
 def get_llm_action(
-    client: OpenAI, obs_dict: dict, step: int, max_steps: int
+    client: OpenAI,
+    obs_dict: dict,
+    step: int,
+    max_steps: int,
+    model_name: str,
 ) -> PermitAction:
     try:
         completion = client.chat.completions.create(
-            model=MODEL_NAME,
+            model=model_name,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": build_user_prompt(obs_dict, step, max_steps)},
@@ -186,14 +247,14 @@ def obs_to_dict(obs) -> dict:
     }
 
 
-def run_task(task_name: str, env, client: OpenAI) -> None:
+def run_task(task_name: str, env, client: OpenAI, model_name: str) -> None:
     max_steps = MAX_STEPS_PER_TASK.get(task_name, 30)
     rewards: List[float] = []
     steps_taken = 0
     score = 0.0
     success = False
 
-    log_start(task=task_name, env=BENCHMARK, model=MODEL_NAME)
+    log_start(task=task_name, env=BENCHMARK, model=model_name)
 
     try:
         # Switch to the target task (env persists across tasks)
@@ -207,7 +268,7 @@ def run_task(task_name: str, env, client: OpenAI) -> None:
                 break
 
             obs_dict = obs_to_dict(obs)
-            action = get_llm_action(client, obs_dict, step, max_steps)
+            action = get_llm_action(client, obs_dict, step, max_steps, model_name)
 
             try:
                 result = env.step(action)
@@ -248,34 +309,127 @@ def run_task(task_name: str, env, client: OpenAI) -> None:
         log_end(success=success, steps=steps_taken, score=score, rewards=rewards)
 
 
+def _wait_for_http(url: str, timeout_s: float = 40.0) -> bool:
+    """Poll a URL until it returns 200 or timeout elapses."""
+    import time
+    import urllib.error
+    import urllib.request
+
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=2) as resp:
+                if 200 <= resp.status < 500:
+                    return True
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
+            pass
+        except Exception:
+            pass
+        time.sleep(1)
+    return False
+
+
+def _launch_container_from_image(image_name: str):
+    """Start the env container via subprocess, return (base_url, container_name).
+    This sidesteps openenv-core's async from_docker_image() which is
+    incompatible with our sync main."""
+    import socket
+    import subprocess
+    import uuid
+
+    # Find a free host port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("", 0))
+        host_port = s.getsockname()[1]
+
+    container_name = f"permit-env-{uuid.uuid4().hex[:8]}"
+    log_diag(
+        f"[INFO] docker run -d --rm --name {container_name} "
+        f"-p {host_port}:8000 {image_name}"
+    )
+    try:
+        subprocess.run(
+            [
+                "docker", "run", "-d", "--rm",
+                "--name", container_name,
+                "-p", f"{host_port}:8000",
+                image_name,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"docker run failed (exit {exc.returncode}): "
+            f"{(exc.stderr or exc.stdout or '').strip()}"
+        ) from exc
+
+    base_url = f"http://localhost:{host_port}"
+    if not _wait_for_http(f"{base_url}/health", timeout_s=45.0):
+        log_diag(f"[WARN] {base_url}/health not ready after 45s")
+    return base_url, container_name
+
+
 def _connect_env():
-    """Return a sync-wrapped PermitEnv client via one of the supported modes."""
+    """Return (sync_client, container_name_or_None).
+
+    container_name is set only when we launched the container ourselves;
+    the caller must `docker stop` it on exit.
+    """
     if OPENENV_BASE_URL:
         log_diag(f"[INFO] Connecting to env at {OPENENV_BASE_URL}")
-        return PermitEnv(base_url=OPENENV_BASE_URL).sync()
+        return PermitEnv(base_url=OPENENV_BASE_URL).sync(), None
     if IMAGE_NAME:
-        log_diag(f"[INFO] Launching env from docker image {IMAGE_NAME}")
-        return PermitEnv.from_docker_image(IMAGE_NAME).sync()
+        base_url, container_name = _launch_container_from_image(IMAGE_NAME)
+        log_diag(f"[INFO] Connecting to {base_url}")
+        return PermitEnv(base_url=base_url).sync(), container_name
     log_diag("[INFO] Falling back to http://localhost:8000")
-    return PermitEnv(base_url="http://localhost:8000").sync()
+    return PermitEnv(base_url="http://localhost:8000").sync(), None
 
 
 def main() -> None:
     if not API_KEY:
-        log_diag("[FATAL] No HF_TOKEN or API_KEY set.")
+        log_diag("[FATAL] Neither API_KEY nor HF_TOKEN is set.")
         for t in TASKS:
             log_start(task=t, env=BENCHMARK, model=MODEL_NAME)
             log_end(success=False, steps=0, score=0.0, rewards=[])
         return
 
+    log_diag(f"[INFO] API_BASE_URL = {API_BASE_URL}")
+    log_diag(f"[INFO] MODEL_NAME   = {MODEL_NAME}")
     client = OpenAI(base_url=API_BASE_URL, api_key=API_KEY)
 
+    # Discover a valid model via the proxy. This is also the first
+    # mandatory proxy call — guarantees the provided API_KEY is used.
     try:
-        env = _connect_env()
+        resolved_model = resolve_model_name(client)
+    except Exception as exc:
+        log_diag(f"[FATAL] Unable to resolve model via proxy: {exc}")
+        for t in TASKS:
+            log_start(task=t, env=BENCHMARK, model=MODEL_NAME)
+            log_end(success=False, steps=0, score=0.0, rewards=[])
+        return
+
+    # Second mandatory proxy call — confirms chat.completions works.
+    try:
+        ensure_llm_proxy_call(client, resolved_model)
+    except Exception as exc:
+        log_diag(f"[FATAL] Proxy readiness check failed: {exc}")
+        for t in TASKS:
+            log_start(task=t, env=BENCHMARK, model=resolved_model)
+            log_end(success=False, steps=0, score=0.0, rewards=[])
+        return
+
+    env = None
+    container_name = None
+    try:
+        env, container_name = _connect_env()
     except Exception as exc:
         log_diag(f"[FATAL] env connect failed: {exc}")
         for t in TASKS:
-            log_start(task=t, env=BENCHMARK, model=MODEL_NAME)
+            log_start(task=t, env=BENCHMARK, model=resolved_model)
             log_end(success=False, steps=0, score=0.0, rewards=[])
         return
 
@@ -287,10 +441,10 @@ def main() -> None:
 
         for task in TASKS:
             try:
-                run_task(task, env, client)
+                run_task(task, env, client, resolved_model)
             except Exception as exc:
                 log_diag(f"[ERROR] run_task {task} crashed: {exc}")
-                log_start(task=task, env=BENCHMARK, model=MODEL_NAME)
+                log_start(task=task, env=BENCHMARK, model=resolved_model)
                 log_end(success=False, steps=0, score=0.0, rewards=[])
     finally:
         try:
@@ -299,6 +453,18 @@ def main() -> None:
                 close_fn()
         except Exception as exc:
             log_diag(f"[DEBUG] env.close() error: {exc}")
+        if container_name:
+            try:
+                import subprocess
+                subprocess.run(
+                    ["docker", "stop", container_name],
+                    capture_output=True,
+                    timeout=20,
+                    check=False,
+                )
+                log_diag(f"[INFO] stopped container {container_name}")
+            except Exception as exc:
+                log_diag(f"[DEBUG] docker stop failed: {exc}")
 
 
 if __name__ == "__main__":
