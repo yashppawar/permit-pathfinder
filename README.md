@@ -23,6 +23,9 @@ tags:
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-green)
 ![Docker](https://img.shields.io/badge/docker-ready-blue)
 ![Tasks](https://img.shields.io/badge/tasks-3%20tiers-orange)
+![Tests](https://img.shields.io/badge/tests-19%20passed-brightgreen)
+
+**[Interactive Demo](https://huggingface.co/spaces/yashppawar/permit-pathfinder-demo)** | **[Expert Trajectories Dataset](https://huggingface.co/datasets/yashppawar/permit-pathfinder-trajectories)** | **[Training Script (TRL GRPO)](train.py)**
 
 ---
 
@@ -266,20 +269,53 @@ PYTHONPATH=. pytest tests/ -v
 
 ---
 
+## Training with TRL
+
+`train.py` provides a minimal [GRPO](https://huggingface.co/docs/trl/v0.25.0/en/grpo_trainer) training loop that uses PermitPathfinder as the reward source, following the official [TRL OpenEnv integration](https://huggingface.co/docs/trl/v0.25.0/openenv) pattern.
+
+Three reward signals are combined:
+- **`reward_env_score`** — the env's dense partial-credit reward (primary signal)
+- **`reward_efficiency`** — bonus for completing in fewer steps
+- **`reward_no_waste`** — penalty for illegal actions
+
+```bash
+# Terminal 1: Start the env
+docker run -d -p 8001:8000 permit-pathfinder:local
+
+# Terminal 2: Start vLLM inference server
+CUDA_VISIBLE_DEVICES=0 trl vllm-serve --model Qwen/Qwen2.5-0.5B-Instruct --port 8000
+
+# Terminal 3: Run GRPO training
+CUDA_VISIBLE_DEVICES=1 python train.py
+```
+
+Expert trajectories for supervised pre-training or offline RL are available at
+[yashppawar/permit-pathfinder-trajectories](https://huggingface.co/datasets/yashppawar/permit-pathfinder-trajectories)
+(60 episodes, 45 scripted-optimal + 15 LLM-generated).
+
+---
+
 ## Architecture
 
 ```
 03-PermitPathfinder/
 ├── inference.py                    # [START]/[STEP]/[END] logger + LLM agent loop
+├── train.py                        # TRL GRPO training script (requires 2x GPU)
 ├── openenv.yaml                    # spec v1, fastapi runtime, port 8000
 ├── Dockerfile                      # root copy (for pre-validator)
+├── LICENSE                         # BSD 3-Clause
 ├── pyproject.toml                  # openenv-core dependency
 ├── models.py                       # PermitAction, PermitObservation (typed)
 ├── client.py                       # EnvClient subclass (sync + from_docker_image)
 ├── __init__.py                     # re-exports PermitEnv, PermitAction
+├── trajectories.jsonl              # 60 expert episodes (HF Dataset source)
 ├── tests/
 │   ├── test_fsm.py                 # FSM transitions, optimal policy, edge cases
 │   └── test_randomization.py       # seed determinism, fee jitter, budget jitter
+├── scripts/
+│   └── generate_trajectories.py    # trajectory generation script
+├── demo/
+│   └── app.py                      # Gradio interactive demo (separate HF Space)
 └── server/
     ├── app.py                      # create_app(PermitEnvironment, ...)
     ├── permit_env_environment.py   # FSM, 3 tasks, grader, missing-doc event

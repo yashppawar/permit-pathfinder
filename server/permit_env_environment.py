@@ -2,8 +2,14 @@
 PermitPathfinder Environment.
 
 An agent opens a business by navigating a DAG of municipal permits.
-Each permit progresses through stages:
-    LOCKED → AVAILABLE → SUBMITTED → APPROVED → PAID → INSPECTED → ISSUED
+Each permit progresses through 5 effective stages:
+    LOCKED → AVAILABLE → APPROVED → PAID → ISSUED
+
+  - LOCKED:    prerequisites not yet met (auto-unlocks when all prereqs ISSUED)
+  - AVAILABLE: ready to submit (action: submit → instantly APPROVED)
+  - APPROVED:  ready to pay (action: pay → deducts fee, moves to PAID)
+  - PAID:      ready for inspection (action: inspect → ISSUED)
+  - ISSUED:    complete — may unlock downstream permits
 
 Permits have prerequisites: a permit becomes AVAILABLE only when all
 prerequisite permits are ISSUED. Acting on a locked/wrong-stage permit
