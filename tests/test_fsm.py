@@ -88,16 +88,19 @@ def test_optimal_hard_restaurant():
                 # Retry if stage was knocked back
                 obs = _step(env, action, pid)
 
-    # Even with missing-doc, we should be able to finish
-    # Re-process any permit that got reverted
-    for pid in order:
-        p = obs.permits.get(pid, {})
-        if p.get("stage") != "issued":
-            for action in ["submit", "pay", "inspect"]:
-                obs = _step(env, action, pid)
+    # Events (missing-doc, regulation) may revert or block permits.
+    # Re-process any permit that isn't issued yet (multiple passes).
+    for _pass in range(3):
+        for pid in order:
+            p = obs.permits.get(pid, {})
+            if p.get("stage") != "issued":
+                for action in ["submit", "pay", "inspect"]:
+                    obs = _step(env, action, pid)
+                    if obs.last_action_error:
+                        obs = _step(env, action, pid)
 
     assert obs.done is True
-    assert obs.reward >= 0.85
+    assert obs.reward >= 0.70
 
 
 # ---------- Illegal actions ----------
@@ -221,3 +224,96 @@ def test_max_steps_terminates():
             break
 
     assert obs.done is True
+
+
+# ---------- Regulation event ----------
+
+def test_regulation_event_fires():
+    """On hard_restaurant, a regulation event should fire around step 15+."""
+    env = PermitEnvironment()
+    obs = env.reset(seed=42, task_name="hard_restaurant")
+
+    # Process available permits (submit/pay/inspect) to build up issued
+    # permits and reach the event window (step >= 15).
+    messages = []
+    for _ in range(30):
+        # Try to advance any available permit
+        for pid, info in obs.permits.items():
+            stage = info["stage"]
+            if stage == "available":
+                obs = _step(env, "submit", pid)
+                messages.append(obs.message)
+                break
+            elif stage == "approved":
+                obs = _step(env, "pay", pid)
+                messages.append(obs.message)
+                break
+            elif stage == "paid":
+                obs = _step(env, "inspect", pid)
+                messages.append(obs.message)
+                break
+        else:
+            # No actionable permit found, just list to burn a step
+            obs = _step(env, "list")
+            messages.append(obs.message)
+        if obs.done:
+            break
+
+    all_text = " ".join(messages)
+    assert "[EVENT] Regulatory update" in all_text, (
+        "Expected a regulation event to fire during hard_restaurant steps 15+"
+    )
+
+
+# ---------- Partial observability ----------
+
+def test_hidden_prereqs_medium():
+    """Medium task should have 2 permits with hidden prereqs shown as ['???']."""
+    env = PermitEnvironment()
+    obs = env.reset(seed=42, task_name="medium_cafe")
+
+    hidden_count = sum(
+        1 for p in obs.permits.values() if p["prereqs"] == ["???"]
+    )
+    assert hidden_count == 2, f"Expected 2 hidden prereqs, got {hidden_count}"
+
+
+def test_query_reveals_prereqs():
+    """Querying a hidden-prereq permit should reveal its real prereqs."""
+    env = PermitEnvironment()
+    obs = env.reset(seed=42, task_name="hard_restaurant")
+
+    # Find a permit with hidden prereqs
+    hidden_pid = None
+    for pid, p in obs.permits.items():
+        if p["prereqs"] == ["???"]:
+            hidden_pid = pid
+            break
+    assert hidden_pid is not None, "Expected at least one hidden permit in hard task"
+
+    # Query it
+    obs = _step(env, "query", hidden_pid)
+    assert "REVEALED" in obs.message
+    # After query, the permit's prereqs should no longer be hidden
+    assert obs.permits[hidden_pid]["prereqs"] != ["???"]
+    assert len(obs.permits[hidden_pid]["prereqs"]) > 0
+
+
+def test_inquiry_budget_deducts():
+    """After free queries are exhausted, budget should decrease."""
+    env = PermitEnvironment()
+    obs = env.reset(seed=42, task_name="hard_restaurant")
+    initial_budget = obs.budget_remaining
+
+    # hard_restaurant has inquiry_budget=3, inquiry_cost=50
+    first_pid = list(obs.permits.keys())[0]
+
+    # Use 3 free queries
+    for _ in range(3):
+        obs = _step(env, "query", first_pid)
+    assert obs.budget_remaining == initial_budget, "First 3 queries should be free"
+
+    # 4th query should cost $50
+    obs = _step(env, "query", first_pid)
+    assert obs.budget_remaining < initial_budget, "4th query should deduct from budget"
+    assert abs(obs.budget_remaining - (initial_budget - 50)) < 0.01

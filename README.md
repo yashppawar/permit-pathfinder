@@ -37,6 +37,23 @@ This isn't a toy or a game. It's a real planning problem that millions of people
 
 ---
 
+## Real-world mapping
+
+Every mechanic in this environment corresponds to a real permit workflow pattern:
+
+| Env Mechanic | Real-World Equivalent |
+|---|---|
+| Permit DAG with prerequisites | NYC DOB requires Certificate of Occupancy only after all trade permits (plumbing, electrical, HVAC) pass inspection |
+| Fee jitter per episode | Municipal fee schedules update quarterly; expedite fees vary by workload |
+| Budget constraint | Small businesses operate on fixed startup capital — the SBA reports median startup costs of $40,000 |
+| Missing-document event | ~30% of permit applications are returned for "insufficient documentation" (ICC Building Safety Journal, 2024) |
+| Hidden prerequisites (medium/hard) | Applicants frequently discover new requirements mid-process — "we also need a grease trap permit" |
+| Inquiry budget | Phone hold times average 45 minutes per agency; each call is a real cost |
+| Regulatory update event (hard) | Zoning code amendments, fee schedule updates, and new environmental review requirements happen mid-project |
+| Waste penalty for illegal actions | Submitting incomplete applications wastes staff time and delays your timeline |
+
+---
+
 ## Permit DAGs by difficulty
 
 ### Easy: Food Truck (3 permits, no dependencies)
@@ -323,6 +340,8 @@ Expert trajectories for supervised pre-training or offline RL are available at
 ```
 
 The server uses OpenEnv's `create_app(...)` factory. `POST /reset` (with empty `{}` body), `POST /step`, `GET /state`, `GET /health`, and `GET /docs` are provided automatically.
+
+`train.py` follows the [TRL OpenEnv integration](https://huggingface.co/docs/trl/v0.25.0/openenv) with 3 decomposed reward signals.
 
 ---
 

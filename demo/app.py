@@ -13,9 +13,12 @@ Deploy:       push to a Gradio-SDK HF Space
 
 import sys
 import os
+import json
 
 # Ensure parent dir is importable
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from openai import OpenAI
 
 import gradio as gr
 import matplotlib
@@ -26,6 +29,10 @@ import networkx as nx
 
 from server.permit_env_environment import PermitEnvironment, TASKS
 from models import PermitAction
+
+API_BASE_URL = os.getenv("API_BASE_URL", "https://api.groq.com/openai/v1")
+MODEL_NAME = os.getenv("MODEL_NAME", "llama-3.3-70b-versatile")
+API_KEY = os.getenv("API_KEY") or os.getenv("HF_TOKEN")
 
 
 # ---------- DAG layout helpers ----------
@@ -240,6 +247,97 @@ def take_action(action_type, permit_id, state):
     return dag_fig, reward_fig, status, obs.message, gr.update(), state
 
 
+# ---------- Auto-solve with LLM ----------
+
+def auto_solve(task_name, state):
+    state = GameState()
+    state.reset(task_name)
+    obs = state.obs
+
+    if not API_KEY:
+        yield (
+            render_dag(obs.permits, obs.task_name),
+            render_reward_curve(state.rewards),
+            "No API_KEY set — cannot auto-solve",
+            "Set API_KEY env var",
+            gr.update(),
+            state,
+        )
+        return
+
+    client = OpenAI(base_url=API_BASE_URL, api_key=API_KEY)
+
+    for step_i in range(1, 21):
+        if state.done:
+            break
+
+        prompt = (
+            f"Permits: {json.dumps(obs.permits)}\n"
+            f"Budget: ${obs.budget_remaining:.2f}\n"
+            f"Available: {obs.available_actions}\n"
+            f"Error: {obs.last_action_error or 'none'}\n"
+            'Reply with ONE JSON: {"action_type": "...", "permit_id": "..."}'
+        )
+
+        text = ""
+        try:
+            completion = client.chat.completions.create(
+                model=MODEL_NAME,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You navigate permits. Reply with ONE JSON action: "
+                            '{"action_type": "submit|pay|inspect|query|list", "permit_id": "<id>"}'
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.2,
+                max_tokens=100,
+            )
+            text = completion.choices[0].message.content.strip()
+            lb, rb = text.find("{"), text.rfind("}")
+            if lb != -1 and rb != -1:
+                data = json.loads(text[lb : rb + 1])
+                action_type = data.get("action_type", "list")
+                permit_id = data.get("permit_id")
+            else:
+                action_type, permit_id = "list", None
+        except Exception:
+            action_type, permit_id = "list", None
+
+        state.step(action_type, permit_id)
+        obs = state.obs
+
+        status = (
+            f"Step {state.step_count} | {action_type}({permit_id or ''}) | "
+            f"Reward: {obs.reward:.3f} | Budget: ${obs.budget_remaining:.2f}"
+        )
+        if state.done:
+            final_score = max(state.rewards) - 0.003 * state.step_count
+            status += f" | DONE! Score: {max(0, final_score):.3f}"
+
+        yield (
+            render_dag(obs.permits, obs.task_name),
+            render_reward_curve(state.rewards),
+            status,
+            f"LLM said: {text or action_type}",
+            gr.update(),
+            state,
+        )
+
+    if not state.done:
+        yield (
+            render_dag(obs.permits, obs.task_name),
+            render_reward_curve(state.rewards),
+            "Max steps reached",
+            obs.message,
+            gr.update(),
+            state,
+        )
+
+
 # ---------- Build UI ----------
 
 def create_app():
@@ -291,6 +389,9 @@ def create_app():
             pay_btn = gr.Button("Pay", variant="primary")
             inspect_btn = gr.Button("Inspect", variant="primary")
 
+        gr.Markdown("### Auto-Solve")
+        auto_btn = gr.Button("Run LLM Agent", variant="stop")
+
         # Wire up events
         outputs = [dag_plot, reward_plot, status_text, message_text, permit_dropdown, state]
 
@@ -312,6 +413,12 @@ def create_app():
                 inputs=[gr.State(action), permit_dropdown, state],
                 outputs=outputs,
             )
+
+        auto_btn.click(
+            auto_solve,
+            inputs=[task_dropdown, state],
+            outputs=outputs,
+        )
 
     return app
 

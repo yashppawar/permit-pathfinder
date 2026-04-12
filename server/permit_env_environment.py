@@ -67,6 +67,9 @@ TASKS: dict = {
         "description": "Open a mobile food vendor. 3 permits, no dependencies.",
         "budget": 500.0,
         "max_steps": 20,
+        "hidden_prereq_count": 0,
+        "inquiry_budget": None,
+        "inquiry_cost": 0,
         "permits": {
             "business_license": {"fee": 50.0, "prereqs": []},
             "food_handler_cert": {"fee": 30.0, "prereqs": []},
@@ -78,6 +81,9 @@ TASKS: dict = {
         "description": "Open a 20-seat café. 6 permits, 2 dependency chains.",
         "budget": 1000.0,
         "max_steps": 40,
+        "hidden_prereq_count": 2,
+        "inquiry_budget": 5,
+        "inquiry_cost": 25,
         "permits": {
             "business_license": {"fee": 50.0, "prereqs": []},
             "zoning_approval": {"fee": 100.0, "prereqs": []},
@@ -98,6 +104,9 @@ TASKS: dict = {
         ),
         "budget": 2500.0,
         "max_steps": 70,
+        "hidden_prereq_count": 5,
+        "inquiry_budget": 3,
+        "inquiry_cost": 50,
         "permits": {
             "business_license": {"fee": 75.0, "prereqs": []},
             "zoning_variance": {"fee": 200.0, "prereqs": []},
@@ -207,17 +216,44 @@ class PermitEnvironment(Environment):
                     STAGE_AVAILABLE if not cfg["prereqs"] else STAGE_LOCKED
                 ),
             }
+
+        # --- Partial observability: hide some prereqs ---
+        self._hidden_prereqs: dict[str, list] = {}
+        hidden_count = task.get("hidden_prereq_count", 0)
+        if hidden_count > 0:
+            # Pick permits that actually have prereqs
+            candidates = [
+                pid for pid, p in self._permits.items() if p["prereqs"]
+            ]
+            self._rng.shuffle(candidates)
+            for pid in candidates[:hidden_count]:
+                self._hidden_prereqs[pid] = list(self._permits[pid]["prereqs"])
+                self._permits[pid]["prereqs"] = ["???"]
+
+        # --- Inquiry budget ---
+        self._queries_used: int = 0
+        self._inquiry_budget = task.get("inquiry_budget")  # None = unlimited
+        self._inquiry_cost = task.get("inquiry_cost", 0)
+
         self._done = False
         self._missing_doc_fired = False
+        self._regulation_event_fired = False
+
+    def _real_prereqs(self, pid: str) -> list:
+        """Return the real prereqs for a permit, whether hidden or visible."""
+        if pid in self._hidden_prereqs:
+            return self._hidden_prereqs[pid]
+        return self._permits[pid]["prereqs"]
 
     def _update_unlocks(self) -> None:
-        """Promote LOCKED → AVAILABLE when all prereqs are ISSUED."""
+        """Promote LOCKED → AVAILABLE when all real prereqs are ISSUED."""
         for pid, p in self._permits.items():
             if p["stage"] != STAGE_LOCKED:
                 continue
+            real = self._real_prereqs(pid)
             if all(
                 self._permits[dep]["stage"] == STAGE_ISSUED
-                for dep in p["prereqs"]
+                for dep in real
             ):
                 p["stage"] = STAGE_AVAILABLE
 
@@ -288,16 +324,25 @@ class PermitEnvironment(Environment):
         """Serialize permits for observation payload."""
         snapshot = {}
         for pid, p in self._permits.items():
-            prereqs_met = all(
-                self._permits[dep]["stage"] == STAGE_ISSUED
-                for dep in p["prereqs"]
-            )
-            snapshot[pid] = {
-                "stage": p["stage"],
-                "fee": p["fee"],
-                "prereqs": p["prereqs"],
-                "prereqs_met": prereqs_met,
-            }
+            if pid in self._hidden_prereqs:
+                # Hidden: show placeholder prereqs, always unmet
+                snapshot[pid] = {
+                    "stage": p["stage"],
+                    "fee": p["fee"],
+                    "prereqs": ["???"],
+                    "prereqs_met": False,
+                }
+            else:
+                prereqs_met = all(
+                    self._permits[dep]["stage"] == STAGE_ISSUED
+                    for dep in p["prereqs"]
+                )
+                snapshot[pid] = {
+                    "stage": p["stage"],
+                    "fee": p["fee"],
+                    "prereqs": p["prereqs"],
+                    "prereqs_met": prereqs_met,
+                }
         return snapshot
 
     def _build_observation(
@@ -317,6 +362,26 @@ class PermitEnvironment(Environment):
             metadata={
                 "step_count": self._state.step_count,
                 "max_steps": self._max_steps,
+                "reward_breakdown": {
+                    "completion_progress": (
+                        sum(1 for p in self._permits.values() if p["stage"] == STAGE_ISSUED)
+                        / max(len(self._permits), 1)
+                    ),
+                    "cost_efficiency": (
+                        self._budget / self._initial_budget
+                        if self._initial_budget
+                        else 0.0
+                    ),
+                    "investigation_efficiency": (
+                        1.0 - (
+                            max(0, self._queries_used - (self._inquiry_budget or self._queries_used))
+                            / max(self._queries_used, 1)
+                        )
+                    ),
+                    "error_rate": (
+                        1.0 - (self._wasted / max(self._state.step_count, 1))
+                    ),
+                },
             },
         )
 
@@ -392,11 +457,43 @@ class PermitEnvironment(Environment):
                 error = f"Unknown permit: {pid}"
                 self._wasted += 1
             else:
-                p = self._permits[pid]
-                message = (
-                    f"{pid}: stage={p['stage']} fee=${p['fee']:.2f} "
-                    f"prereqs={p['prereqs']}"
-                )
+                # Inquiry budget tracking
+                self._queries_used += 1
+                budget_warning = ""
+                if (
+                    self._inquiry_budget is not None
+                    and self._queries_used > self._inquiry_budget
+                ):
+                    cost = self._inquiry_cost
+                    if self._budget >= cost:
+                        self._budget -= cost
+                        budget_warning = (
+                            f" [Inquiry fee: ${cost} deducted. "
+                            f"Budget: ${self._budget:.2f}]"
+                        )
+                    else:
+                        budget_warning = (
+                            f" [WARNING: Insufficient budget for ${cost} "
+                            f"inquiry fee (have ${self._budget:.2f})]"
+                        )
+
+                # Reveal hidden prereqs if queried
+                if pid in self._hidden_prereqs:
+                    real_prereqs = self._hidden_prereqs.pop(pid)
+                    self._permits[pid]["prereqs"] = real_prereqs
+                    message = (
+                        f"{pid}: stage={self._permits[pid]['stage']} "
+                        f"fee=${self._permits[pid]['fee']:.2f} "
+                        f"prereqs={real_prereqs} [REVEALED]"
+                        f"{budget_warning}"
+                    )
+                else:
+                    p = self._permits[pid]
+                    message = (
+                        f"{pid}: stage={p['stage']} fee=${p['fee']:.2f} "
+                        f"prereqs={p['prereqs']}"
+                        f"{budget_warning}"
+                    )
 
         elif atype == "submit":
             if pid not in self._permits:
@@ -487,6 +584,76 @@ class PermitEnvironment(Environment):
                 self._missing_doc_fired = True
                 if not error:
                     message += f" [EVENT] Missing document: {victim} reverted to PAID (needs re-inspection)."
+
+        # Dynamic regulation event (hard task only): once, at a random step
+        # between 15-25, either hike a fee or add a new prerequisite.
+        if (
+            self._task_name == "hard_restaurant"
+            and not self._regulation_event_fired
+            and self._state.step_count >= 15
+        ):
+            event_type = self._rng.choice(["fee_hike", "new_prereq"])
+
+            if event_type == "fee_hike":
+                # Pick a random permit NOT yet ISSUED, in stage AVAILABLE or APPROVED
+                candidates = [
+                    pid for pid, p in self._permits.items()
+                    if p["stage"] in (STAGE_AVAILABLE, STAGE_APPROVED)
+                ]
+                if candidates:
+                    target = self._rng.choice(candidates)
+                    new_fee = round(self._permits[target]["fee"] * 2, 2)
+                    self._permits[target]["fee"] = new_fee
+                    self._regulation_event_fired = True
+                    if not error:
+                        message += (
+                            f" [EVENT] Regulatory update: {target} fee"
+                            f" increased to ${new_fee:.2f}"
+                        )
+
+            elif event_type == "new_prereq":
+                # Pick a random permit NOT yet ISSUED, in stage LOCKED or AVAILABLE,
+                # that has at least one real prereq
+                candidates = [
+                    pid for pid, p in self._permits.items()
+                    if p["stage"] in (STAGE_LOCKED, STAGE_AVAILABLE)
+                    and self._real_prereqs(pid)
+                ]
+                issued_permits = [
+                    pid for pid, p in self._permits.items()
+                    if p["stage"] == STAGE_ISSUED
+                ]
+                if candidates and issued_permits:
+                    target = self._rng.choice(candidates)
+                    real = self._real_prereqs(target)
+                    # Pick a random already-ISSUED permit as the new prereq
+                    # (exclude those already in the target's prereqs)
+                    valid_new_prereqs = [
+                        ip for ip in issued_permits
+                        if ip not in real
+                    ]
+                    if valid_new_prereqs:
+                        new_prereq = self._rng.choice(valid_new_prereqs)
+                        # Add to real prereqs (handles hidden prereq case)
+                        if target in self._hidden_prereqs:
+                            self._hidden_prereqs[target].append(new_prereq)
+                        else:
+                            self._permits[target]["prereqs"].append(new_prereq)
+                        # If the permit was AVAILABLE and the new prereq is NOT
+                        # issued, revert to LOCKED (though we picked from issued
+                        # permits, so this won't normally trigger — but we check
+                        # for correctness)
+                        if (
+                            self._permits[target]["stage"] == STAGE_AVAILABLE
+                            and self._permits[new_prereq]["stage"] != STAGE_ISSUED
+                        ):
+                            self._permits[target]["stage"] = STAGE_LOCKED
+                        self._regulation_event_fired = True
+                        if not error:
+                            message += (
+                                f" [EVENT] Regulatory update: {target}"
+                                f" now also requires {new_prereq}"
+                            )
 
         self._done = self._check_done()
         return self._build_observation(message=message, error=error)
