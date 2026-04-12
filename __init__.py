@@ -6,8 +6,12 @@
 
 """Permit Env Environment."""
 
-from .client import PermitEnv
-from .models import PermitAction, PermitObservation
+try:
+    from .client import PermitEnv
+    from .models import PermitAction, PermitObservation
+except ImportError:
+    from client import PermitEnv
+    from models import PermitAction, PermitObservation
 
 __all__ = [
     "PermitAction",

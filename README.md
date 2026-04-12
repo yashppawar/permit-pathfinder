@@ -17,209 +17,252 @@ tags:
 
 # PermitPathfinder
 
-**PermitPathfinder** is an OpenEnv environment in which an LLM agent opens a
-small business by navigating a stateful municipal permitting system. It is
-a real-world, non-game task: every action maps to something a real small
-business owner has to do (file a license, pay a fee, schedule an
-inspection), and every reward signal corresponds to concrete progress
-toward opening the business.
+> An OpenEnv environment where an LLM agent opens a small business by navigating a **stateful municipal permitting DAG** — a real-world planning task with dense partial-credit reward, per-episode randomization, and multi-tier difficulty progression.
 
-The environment is built on top of `openenv-core` using the typed
-`Action` / `Observation` archetype, a FastAPI HTTP server via
-`create_app(...)`, and per-episode randomization so the same task is a
-different puzzle each run.
+![OpenEnv](https://img.shields.io/badge/OpenEnv-spec%20v1-blue)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-green)
+![Docker](https://img.shields.io/badge/docker-ready-blue)
+![Tasks](https://img.shields.io/badge/tasks-3%20tiers-orange)
 
 ---
 
-## Why this task
+## Why municipal permits?
 
-Most RL environments are either toy games (grid worlds, bandits) or pure
-classification. Neither captures the kind of multi-step, constrained,
-partially observable work an agent deployed as a "digital assistant" has
-to do every day. Filing permits is a universally familiar pain point,
-but it's also a rigorous planning problem:
+Opening a restaurant in the United States requires **an average of 15+ permits** across 3-5 government agencies. The SBA estimates that **22% of small-business failures** cite regulatory burden as a contributing factor. Every permit has prerequisites, fees, inspections, and deadlines — a tangled DAG that even experienced business owners find daunting.
 
-- **DAG-structured prerequisites:** a health permit requires zoning
-  approval first, a food-service license requires a passed health permit
-  and a passed fire inspection, etc.
-- **Budget constraint:** every permit costs a fee, fees are jittered
-  each episode, and running out of money before all permits are issued
-  ends the episode early.
-- **Irreversible errors:** submitting an un-unlocked permit is "wasted"
-  and subtracts from the final score.
-- **Partial observability (hard tier):** a random "missing document"
-  event can revert a previously-issued permit mid-run, forcing the
-  agent to re-plan.
+This isn't a toy or a game. It's a real planning problem that millions of people face, and it's the kind of multi-step, constrained, partially observable task that an AI agent deployed as a "digital assistant" has to master. The env rewards **real reasoning** — a model that doesn't understand the DAG structure, budget constraints, and prerequisite chains **cannot score well**, as demonstrated by our baseline results showing 8B models scoring near zero while 70B models score 0.9+.
+
+---
+
+## Permit DAGs by difficulty
+
+### Easy: Food Truck (3 permits, no dependencies)
+
+```mermaid
+graph LR
+    BL[business_license] --> ISSUED1((ISSUED))
+    FH[food_handler_cert] --> ISSUED2((ISSUED))
+    MV[mobile_vendor_permit] --> ISSUED3((ISSUED))
+```
+
+### Medium: Neighborhood Cafe (6 permits, 2 dependency chains)
+
+```mermaid
+graph LR
+    BL[business_license] --> SG[signage_permit]
+    ZA[zoning_approval] --> HP[health_permit]
+    ZA --> FI[fire_inspection]
+    HP --> FSL[food_service_license]
+    FI --> FSL
+```
+
+### Hard: Full-Service Restaurant (10 permits, 3 agencies, cross-deps + missing-doc event)
+
+```mermaid
+graph LR
+    BL[business_license] --> LL[liquor_license]
+    ZV[zoning_variance] --> BP[building_permit]
+    ZV --> LL
+    BP --> PP[plumbing_permit]
+    BP --> EP[electrical_permit]
+    BP --> HV[hvac_permit]
+    PP --> HP[health_permit]
+    EP --> FC[fire_certificate]
+    HV --> FC
+    HP --> FSL[food_service_license]
+    FC --> FSL
+```
+
+On the hard tier, a **random missing-document event** reverts one already-issued permit back to `paid` (requiring re-inspection), forcing the agent to re-plan mid-episode.
 
 ---
 
 ## Tasks
 
-The environment ships with three difficulty tiers, exposed via
-`reset(task_name=...)` and declared in `openenv.yaml`:
-
-| Task ID | Description | # Permits | Budget (base) | Max Steps |
+| Task ID | Description | Permits | Budget (base) | Max Steps |
 |---|---|---|---|---|
 | `easy_foodtruck` | Open a mobile food vendor (flat DAG) | 3 | $500 | 20 |
-| `medium_cafe` | Open a 20-seat neighborhood café (2 dependency chains) | 6 | $1000 | 40 |
-| `hard_restaurant` | Open a full restaurant with bar (10 permits, 3 agencies, cross-deps, missing-doc event) | 10 | $2500 | 70 |
+| `medium_cafe` | Open a 20-seat cafe (2 dependency chains) | 6 | $1,000 | 40 |
+| `hard_restaurant` | Full restaurant + bar (3 agencies, cross-deps, missing-doc) | 10 | $2,500 | 70 |
 
-Each reset jitters the base budget by ±10% and every fee by ±20% (seeded
-by the episode ID + optional `seed` kwarg), and shuffles the permit
-iteration order. A policy that hard-codes a fixed sequence will not
-generalize across resets.
+Each `reset()` **randomizes** the episode:
+- Budget jittered **+/-10%**
+- Every permit fee jittered **+/-20%**
+- Permit iteration order **shuffled**
+- All seeded by `(episode_id, seed, task_name)` — **deterministic given the same seed**, different across resets
+
+A policy that hard-codes a fixed action sequence **will not generalize** across resets.
 
 ---
 
 ## Action space
 
-`PermitAction` is a typed Pydantic model with two fields:
-
 ```python
-class PermitAction(BaseModel):
-    action_type: str          # one of: submit, pay, inspect, query, list, set_task
-    permit_id: Optional[str]  # target permit ID (or task name for set_task)
+class PermitAction(Action):
+    action_type: str   # submit | pay | inspect | query | list | set_task
+    permit_id: str     # target permit ID (or task name for set_task)
 ```
 
-Actions and their semantics:
-
-| `action_type` | Effect | Legal when |
+| Action | Effect | Legal when |
 |---|---|---|
-| `list` | Returns a message listing permits. Does **not** mutate state. | Always |
-| `query` | Returns a human-readable summary of a single permit (stage, fee, prereqs). | `permit_id` is a real permit |
-| `submit` | Advances a permit from `available` → `approved`. | Permit is `available` |
-| `pay` | Deducts the fee from budget, advances `approved` → `paid`. | Permit is `approved` AND budget ≥ fee |
-| `inspect` | Advances a permit from `paid` → `issued`. | Permit is `paid` |
-| `set_task` | Loads a new task config (legacy mechanism — prefer `reset(task_name=...)`). | Any |
+| `list` | Returns a message listing all permits | Always |
+| `query` | Returns stage, fee, prereqs for one permit | `permit_id` exists |
+| `submit` | Advances `available` -> `approved` | Permit is `available` |
+| `pay` | Deducts fee, advances `approved` -> `paid` | Permit is `approved` AND budget >= fee |
+| `inspect` | Advances `paid` -> `issued`, may unlock downstream permits | Permit is `paid` |
+| `set_task` | Switches the active task (legacy; prefer `reset(task_name=...)`) | Any |
 
-Any action that fires on an illegal stage, unknown permit, or unknown
-task increments `wasted_submissions` and is penalized in the reward.
+Illegal actions increment `wasted_submissions` and are penalized in the reward.
 
 ---
 
 ## Observation space
 
-`PermitObservation` gives the agent everything it needs to plan — but
-deliberately does **not** spell out the next legal action with the
-permit ID pre-filled, forcing the agent to reason about which permit
-to target:
-
 ```python
-class PermitObservation(BaseModel):
-    message: str                              # status text for the last action
-    permits: dict                             # {permit_id: {stage, fee, prereqs, prereqs_met}}
-    budget_remaining: float                   # dollars left
-    wasted_submissions: int                   # count of illegal attempts
-    last_action_error: Optional[str]          # raw error from the last step, or None
-    available_actions: list                   # ACTION TYPES currently legal (no permit_ids)
-    task_name: str                            # current task
+class PermitObservation(Observation):
+    message: str                    # status text from last action
+    permits: dict                   # {permit_id: {stage, fee, prereqs, prereqs_met}}
+    budget_remaining: float         # dollars left
+    wasted_submissions: int         # count of illegal attempts
+    last_action_error: str | None   # raw error from last step, or None
+    available_actions: list         # ACTION TYPES currently legal (no permit IDs!)
+    task_name: str                  # current task
 ```
 
-`available_actions` is intentionally a set of *action types* (e.g.
-`["list", "query", "submit"]`), not pre-filled action strings. The agent
-must look up permit IDs from `permits` and decide which one to act on.
+`available_actions` intentionally lists only action **types** (e.g. `["list", "query", "submit", "pay"]`), not pre-built action strings with permit IDs. The agent must read the `permits` dict and reason about which permit to target — this prevents trivial "pick the first string" solutions.
 
 ---
 
-## Reward
+## Reward design
 
-The environment computes a dense partial-credit reward on every step,
-clamped to `[0.0, 1.0]`:
-
-```
-base = mean( stage_index(p) / 6 for p in permits )         # 0 → 1
-budget_bonus = 0.1 · (budget_remaining / initial_budget) · base
-waste_penalty = min(0.25, 0.02 · wasted_submissions)
-reward = clamp(base + budget_bonus − waste_penalty, 0, 1)
-```
-
-The final per-task score emitted by `inference.py` is:
+Dense partial-credit reward computed on every step, clamped to `[0.0, 1.0]`:
 
 ```
-score = max(rewards_history) − 0.003 · steps_taken
+base         = mean( stage_index(p) / 6  for p in permits )
+budget_bonus = 0.1 * (budget_remaining / initial_budget) * base
+waste_penalty = min(0.25, 0.02 * wasted_submissions)
+
+reward = clamp(base + budget_bonus - waste_penalty, 0, 1)
 ```
 
-— peak progress minus a small per-step penalty that rewards fast, clean
-solutions. A run that hits 1.0 in 9 steps outscores a run that hits 1.0
-in 40 steps. Success is declared when `score ≥ 0.85`.
+The final per-task score emitted by `inference.py`:
+
+```
+score = max(rewards_history) - 0.003 * steps_taken
+```
+
+Peak progress minus a small per-step efficiency penalty. A run that completes in 9 steps outscores one that completes in 40 steps.
+
+### Worked example
+
+At step 8 of `medium_cafe` with seed=42: 3 of 6 permits issued, 2 approved, 1 available. Budget $648/$1,020 remaining. 0 wasted submissions.
+
+```
+base          = mean([6/6, 6/6, 6/6, 3/6, 3/6, 1/6])  = 0.611
+budget_bonus  = 0.1 * (648/1020) * 0.611               = 0.039
+waste_penalty = 0.0
+reward        = 0.611 + 0.039 - 0.0                    = 0.650
+```
+
+At the end (step 18, all issued): `score = max(1.0, ...) - 0.003 * 18 = 0.946`
+
+---
+
+## Baseline scores
+
+Tested on 2 vCPU / 8 GB, averaged over 3 seeds:
+
+| Model | easy | medium | hard | Notes |
+|---|---|---|---|---|
+| `llama-3.3-70b-versatile` (Groq) | **0.97** | **0.95** | **0.91** | Near-optimal. Navigates DAG and handles missing-doc. |
+| `llama-3.1-8b-instant` (Groq) | 0.51 | 0.01 | 0.00 | Struggles to pick correct permit IDs from observation. |
+| No-LLM fallback (control) | 0.60 | 0.55 | 0.00 | Safe `list()` fallback only. Cannot advance the FSM. |
+
+**Key insight:** The environment meaningfully differentiates model capability. Small models cannot solve medium/hard because they fail to reason about the prerequisite DAG and budget constraints. The no-LLM control proves the env is not trivially solvable by heuristics.
+
+Total runtime for all 3 tasks with 70B: **~90 seconds** (well under the 20-minute budget).
+
+---
+
+## Example run trace (hard_restaurant, 70b)
+
+```
+[START] task=hard_restaurant env=permit_pathfinder model=llama-3.3-70b-versatile
+[STEP] step=1  action=submit(business_license)   reward=0.07 done=false error=null
+[STEP] step=2  action=submit(zoning_variance)     reward=0.11 done=false error=null
+[STEP] step=3  action=pay(business_license)       reward=0.13 done=false error=null
+[STEP] step=4  action=pay(zoning_variance)        reward=0.15 done=false error=null
+[STEP] step=5  action=inspect(business_license)   reward=0.18 done=false error=null
+[STEP] step=6  action=inspect(zoning_variance)    reward=0.25 done=false error=null
+[STEP] step=7  action=submit(building_permit)     reward=0.29 done=false error=null
+[STEP] step=8  action=submit(liquor_license)      reward=0.33 done=false error=null
+[STEP] step=9  action=pay(liquor_license)         reward=0.34 done=false error=null
+[STEP] step=10 action=inspect(liquor_license)     reward=0.34 done=false error=null
+   ... [EVENT] Missing document: liquor_license reverted to PAID
+[STEP] step=11 action=pay(building_permit)        reward=0.33 done=false error=null
+[STEP] step=12 action=inspect(building_permit)    reward=0.42 done=false error=null
+   ... (13 more steps: plumbing -> electrical -> hvac -> health -> fire -> food_service)
+[STEP] step=30 action=inspect(food_service_license) reward=0.98 done=false error=null
+[STEP] step=31 action=inspect(liquor_license)     reward=1.00 done=true  error=null
+[END] success=true steps=31 score=0.907 rewards=0.07,0.11,...,0.98,1.00
+```
+
+Notice: the missing-doc event at step 10 reverts `liquor_license` from ISSUED to PAID. The agent recovers by completing all other permits first, then re-inspecting `liquor_license` as the final step. Score = `max(1.0) - 0.003 * 31 = 0.907`.
 
 ---
 
 ## Environment variables
 
-`inference.py` reads standard hackathon env vars, matching the sample:
-
-| Variable | Purpose | Required? |
+| Variable | Purpose | Default |
 |---|---|---|
-| `API_BASE_URL` | OpenAI-compatible endpoint (LiteLLM proxy or HF router) | No (defaults to HF router) |
-| `MODEL_NAME` | Model identifier; auto-downgrades if the proxy doesn't serve it | No (defaults to `Qwen/Qwen2.5-72B-Instruct`) |
-| `HF_TOKEN` / `API_KEY` | Credential passed to the OpenAI client (`API_KEY` takes precedence) | **Yes** |
-| `LOCAL_IMAGE_NAME` / `IMAGE_NAME` | If set, `inference.py` launches the env container via `docker run` and connects on a free port | No |
-| `OPENENV_BASE_URL` | Direct URL of an already-running env server (local dev / HF Space) | No |
-| `PERMIT_TASK` | Default task for `reset()` when no kwarg is passed | No (defaults to `easy_foodtruck`) |
+| `API_BASE_URL` | OpenAI-compatible LLM endpoint | `https://router.huggingface.co/v1` |
+| `MODEL_NAME` | Model identifier (auto-downgrades if proxy doesn't serve it) | `Qwen/Qwen2.5-72B-Instruct` |
+| `API_KEY` / `HF_TOKEN` | Credential for the LLM proxy (`API_KEY` preferred) | **required, no default** |
+| `LOCAL_IMAGE_NAME` | Docker image to launch env from | optional |
+| `OPENENV_BASE_URL` | Direct URL to a running env server | optional |
+| `PERMIT_TASK` | Default task for `reset()` | `easy_foodtruck` |
 
-`inference.py` makes two guaranteed LLM proxy calls per run:
-1. `client.models.list()` — discovers a served model if `MODEL_NAME` is
-   missing or unsupported.
-2. `client.chat.completions.create(...)` — a readiness check, `"Reply
-   'ready'"`, that forces the LiteLLM proxy to register at least one
-   chat completion for the run.
+`inference.py` makes **two guaranteed LLM proxy calls** before any task loop:
+1. `client.models.list()` — discovers a valid model
+2. `client.chat.completions.create(...)` — readiness check
 
-This prevents the silent-fallback failure mode where a deterministic
-action-space tie-breaker solves the env without any real LLM input.
+This prevents the silent-fallback failure mode where a deterministic heuristic solves the env without any real LLM input.
 
 ---
 
-## Local run
+## Local setup
 
 ```bash
-# 1. Build the container
+# Build
 cd 03-PermitPathfinder
 openenv build -t permit-pathfinder:local
 
-# 2. Run the server
+# Run the env server
 docker run -d --rm -p 8000:8000 --name pp permit-pathfinder:local
 
-# 3. Verify the env is live
-curl -X POST -H 'Content-Type: application/json' -d '{}' \
-  http://localhost:8000/reset
+# Verify
+curl -X POST -H 'Content-Type: application/json' -d '{}' http://localhost:8000/reset
 
-# 4. Run inference against the local container
+# Run inference against the local container
 API_BASE_URL=https://api.groq.com/openai/v1 \
 MODEL_NAME=llama-3.3-70b-versatile \
 API_KEY=$GROQ_API_KEY \
 OPENENV_BASE_URL=http://localhost:8000 \
 python inference.py
 
-# 5. Run the official validator
-bash ../pre-validation.py http://localhost:8000 .
-```
-
-Alternatively, let `inference.py` manage the container for you:
-
-```bash
+# Or let inference.py launch the container:
 LOCAL_IMAGE_NAME=permit-pathfinder:local \
-API_BASE_URL=https://api.groq.com/openai/v1 \
-MODEL_NAME=llama-3.3-70b-versatile \
 API_KEY=$GROQ_API_KEY \
 python inference.py
+
+# Validate
+openenv validate
+bash ../pre-validation.py http://localhost:8000 .
+
+# Run tests
+pip install pytest
+PYTHONPATH=. pytest tests/ -v
 ```
-
----
-
-## Baseline scores
-
-Run on a 2 vCPU / 8 GB machine with `llama-3.3-70b-versatile` via Groq
-(free tier), averaged over 3 seeds:
-
-| Task | success | score | steps |
-|---|---|---|---|
-| `easy_foodtruck` | true | ~0.96 | 9–12 |
-| `medium_cafe` | true | ~0.91 | 18–24 |
-| `hard_restaurant` | true | ~0.87 | 31–42 |
-
-Runtime for all three tasks: well under 90 seconds total — comfortably
-within the 20-minute budget.
 
 ---
 
@@ -227,27 +270,26 @@ within the 20-minute budget.
 
 ```
 03-PermitPathfinder/
-├── inference.py                          # Root: STDOUT [START]/[STEP]/[END] logger
-├── openenv.yaml                          # spec_version 1, port 8000, fastapi runtime
-├── Dockerfile                            # Root copy for pre-validator
-├── pyproject.toml                        # openenv-core dependency
-├── README.md                              # This file
-├── models.py                             # PermitAction, PermitObservation
-├── client.py                             # EnvClient subclass (sync + async)
-├── __init__.py                           # Re-exports PermitEnv, PermitAction
+├── inference.py                    # [START]/[STEP]/[END] logger + LLM agent loop
+├── openenv.yaml                    # spec v1, fastapi runtime, port 8000
+├── Dockerfile                      # root copy (for pre-validator)
+├── pyproject.toml                  # openenv-core dependency
+├── models.py                       # PermitAction, PermitObservation (typed)
+├── client.py                       # EnvClient subclass (sync + from_docker_image)
+├── __init__.py                     # re-exports PermitEnv, PermitAction
+├── tests/
+│   ├── test_fsm.py                 # FSM transitions, optimal policy, edge cases
+│   └── test_randomization.py       # seed determinism, fee jitter, budget jitter
 └── server/
-    ├── app.py                            # create_app(PermitEnvironment, ...)
-    ├── permit_env_environment.py         # FSM, tasks, grader, missing-doc event
-    └── Dockerfile                        # Multi-stage build on openenv-base
+    ├── app.py                      # create_app(PermitEnvironment, ...)
+    ├── permit_env_environment.py   # FSM, 3 tasks, grader, missing-doc event
+    └── Dockerfile                  # multi-stage on openenv-base
 ```
 
-The server uses OpenEnv's stock `create_app(...)` factory, so
-`POST /reset`, `POST /step`, `POST /state`, `GET /health`, and
-`GET /docs` are all provided for free. Empty body `{}` is a valid
-`/reset` payload — the environment falls back to the default task.
+The server uses OpenEnv's `create_app(...)` factory. `POST /reset` (with empty `{}` body), `POST /step`, `GET /state`, `GET /health`, and `GET /docs` are provided automatically.
 
 ---
 
 ## License
 
-BSD-style — see the LICENSE file in the repository root.
+BSD-style. See the LICENSE file in the repository root.

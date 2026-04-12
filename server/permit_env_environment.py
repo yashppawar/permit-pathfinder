@@ -151,8 +151,17 @@ class PermitEnvironment(Environment):
     # ---------- Task lifecycle ----------
 
     def _derive_rng(self) -> random.Random:
-        """Build a deterministic RNG from (episode_id, seed, task_name)."""
-        key = f"{self._state.episode_id}|{self._seed}|{self._task_name}"
+        """Build a deterministic RNG.
+
+        When a seed is provided, the RNG depends ONLY on (seed, task_name)
+        so identical seeds produce identical episodes — required for
+        reproducibility. When no seed is given, the random episode_id
+        provides per-reset variation.
+        """
+        if self._seed is not None:
+            key = f"{self._seed}|{self._task_name}"
+        else:
+            key = f"{self._state.episode_id}|{self._task_name}"
         return random.Random(hash(key) & 0xFFFFFFFF)
 
     def _init_task(self, task_name: str) -> None:
